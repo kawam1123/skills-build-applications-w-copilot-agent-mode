@@ -1,17 +1,45 @@
 import { Activity, Team, User, Workout } from '../models/index.js';
 
 export async function listActivities() {
-  return Activity.find().populate('user team').lean();
+  const activities = await Activity.find().populate('user team').lean();
+  return activities.map(activity => ({
+    ...activity,
+    user: (activity.user as any)?._id?.toString() || activity.user,
+    team: (activity.team as any)?._id?.toString() || activity.team,
+  }));
 }
 
 export async function createActivity(input: unknown) {
   const data = input as Record<string, unknown>;
+  
+  // Map userId/teamId to user/team for API compatibility
+  if (data.userId && !data.user) data.user = data.userId;
+  if (data.teamId && !data.team) data.team = data.teamId;
+  
+  // Set defaults for optional fields
+  if (!data.points && data.minutes) data.points = data.minutes;
+  if (!data.occurredAt) data.occurredAt = new Date();
+  
   const activity = new Activity(data);
   const error = activity.validateSync();
   if (error) {
     throw Object.assign(new Error('Activity validation failed'), { status: 400 });
   }
-  return activity.save();
+  
+  // Verify that referenced user and team exist
+  const userExists = await User.findById(activity.user);
+  const teamExists = await Team.findById(activity.team);
+  
+  if (!userExists || !teamExists) {
+    throw Object.assign(new Error('Invalid user or team reference'), { status: 400 });
+  }
+  
+  const saved = await activity.save();
+  return {
+    ...saved.toObject(),
+    user: saved.user.toString(),
+    team: saved.team.toString(),
+  };
 }
 
 export async function listTeams() {
