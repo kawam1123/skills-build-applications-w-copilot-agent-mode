@@ -1,107 +1,130 @@
+import mongoose from 'mongoose';
 import { Activity, Team, User, Workout } from '../models/index.js';
 
 export async function listActivities() {
-  const activities = await Activity.find().populate('user team').lean();
-  return activities.map(activity => ({
-    ...activity,
-    user: (activity.user as any)?._id?.toString() || activity.user,
-    team: (activity.team as any)?._id?.toString() || activity.team,
-  }));
+  return Activity.find().lean();
 }
 
 export async function createActivity(input: unknown) {
-  const data = input as Record<string, unknown>;
-  
-  // Map userId/teamId to user/team for API compatibility
-  if (data.userId && !data.user) data.user = data.userId;
-  if (data.teamId && !data.team) data.team = data.teamId;
-  
-  // Set defaults for optional fields
-  if (!data.points && data.minutes) data.points = data.minutes;
-  if (!data.occurredAt) data.occurredAt = new Date();
-  
-  const activity = new Activity(data);
-  const error = activity.validateSync();
-  if (error) {
-    throw Object.assign(new Error('Activity validation failed'), { status: 400 });
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw Object.assign(new Error('Invalid activity input'), { status: 400 });
   }
-  
-  // Verify that referenced user and team exist
-  const userExists = await User.findById(activity.user);
-  const teamExists = await Team.findById(activity.team);
-  
-  if (!userExists || !teamExists) {
-    throw Object.assign(new Error('Invalid user or team reference'), { status: 400 });
+
+  const { userId, teamId, type, minutes } = input as Record<string, unknown>;
+  if (
+    typeof userId !== 'string' || !mongoose.Types.ObjectId.isValid(userId) ||
+    typeof teamId !== 'string' || !mongoose.Types.ObjectId.isValid(teamId) ||
+    typeof type !== 'string' || type.trim() === '' ||
+    typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes < 1
+  ) {
+    throw Object.assign(new Error('Invalid activity input'), { status: 400 });
   }
-  
-  const saved = await activity.save();
-  return {
-    ...saved.toObject(),
-    user: saved.user.toString(),
-    team: saved.team.toString(),
-  };
+
+  const [user, team] = await Promise.all([
+    User.findById(userId).lean(),
+    Team.findById(teamId).lean(),
+  ]);
+  if (!user || !team) {
+    throw Object.assign(new Error('Activity references a missing user or team'), { status: 400 });
+  }
+
+  return Activity.create({
+    user: user._id,
+    team: team._id,
+    type: type.trim(),
+    minutes,
+    points: minutes,
+    occurredAt: new Date(),
+  });
 }
 
 export async function listTeams() {
-  const teams = await Team.find().populate('members').lean();
-  return teams.map(team => ({
-    ...team,
-    members: (team.members as any[]).map(m => m._id?.toString?.() || m._id || m.toString()),
-  }));
+  return Team.find().lean();
 }
 
 export async function createTeam(input: unknown) {
-  const data = input as Record<string, unknown>;
-  if (!data.name || !data.mascot) {
-    throw Object.assign(new Error('Team validation failed'), { status: 400 });
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw Object.assign(new Error('Invalid team input'), { status: 400 });
   }
-  const team = new Team(data);
-  const error = team.validateSync();
-  if (error) {
-    throw Object.assign(new Error('Team validation failed'), { status: 400 });
+
+  const { name, mascot, members = [] } = input as Record<string, unknown>;
+  if (
+    typeof name !== 'string' || name.trim() === '' ||
+    typeof mascot !== 'string' || mascot.trim() === '' ||
+    !Array.isArray(members)
+  ) {
+    throw Object.assign(new Error('Invalid team input'), { status: 400 });
   }
-  return team.save();
+
+  if (members.some((member) => typeof member !== 'string' || !mongoose.Types.ObjectId.isValid(member))) {
+    throw Object.assign(new Error('Invalid team member'), { status: 400 });
+  }
+
+  const memberIds = members as string[];
+  if (memberIds.length > 0) {
+    const memberCount = await User.countDocuments({ _id: { $in: memberIds } });
+    if (memberCount !== memberIds.length) {
+      throw Object.assign(new Error('Team references a missing member'), { status: 400 });
+    }
+  }
+
+  const team = await Team.create({
+    name: name.trim(),
+    mascot: mascot.trim(),
+    members: memberIds,
+  });
+  await User.updateMany({ _id: { $in: memberIds } }, { $set: { team: team._id } });
+  return team;
 }
 
 export async function getLeaderboard() {
-  const activities = await Activity.find().populate('team');
-  const teamPoints = new Map<string, { teamName: string; totalPoints: number; teamId: string }>();
-  
-  for (const activity of activities) {
-    const team = activity.team as any;
-    const teamId = team._id.toString();
-    if (!teamPoints.has(teamId)) {
-      teamPoints.set(teamId, { teamName: team.name, totalPoints: 0, teamId });
-    }
-    const entry = teamPoints.get(teamId)!;
-    entry.totalPoints += activity.points || 0;
-  }
-  
-  const rankings = Array.from(teamPoints.values())
-    .sort((a, b) => b.totalPoints - a.totalPoints)
-    .map((entry, index) => ({ ...entry, rank: index + 1 }));
-  
-  return rankings.map(({ teamId, ...rest }) => rest);
+  const totals = await Activity.aggregate([
+    { $group: { _id: '$team', totalPoints: { $sum: '$points' } } },
+    { $sort: { totalPoints: -1 } },
+  ]);
+
+  const teams = await Team.find({
+    _id: { $in: totals.map((entry) => entry._id) },
+  }).lean();
+  const teamNames = new Map(teams.map((team) => [team._id.toString(), team.name]));
+
+  return totals
+    .filter((entry) => teamNames.has(entry._id.toString()))
+    .map((entry, index) => ({
+      teamName: teamNames.get(entry._id.toString()),
+      totalPoints: entry.totalPoints,
+      rank: index + 1,
+    }));
 }
 
 export async function suggestWorkouts(userEmail: string) {
-  const user = await User.findOne({ email: userEmail });
+  const user = await User.findOne({ email: userEmail }).lean();
   if (!user) {
-    const error = new Error('User not found');
-    throw Object.assign(error, { status: 404 });
+    throw Object.assign(new Error('User not found'), { status: 404 });
   }
-  
-  const userActivities = await Activity.find({ user: user._id });
-  const activityTypes = new Set(userActivities.map(a => a.type));
-  
-  const workouts = await Workout.find({ focus: user.fitnessGoal });
-  
-  return workouts.map(w => ({
-    title: w.title,
-    focus: w.focus,
-    reason: `Build ${w.focus} based on your ${Array.from(activityTypes).join(', ')} activities`,
-    minutes: w.minutes,
-    difficulty: w.difficulty,
+
+  const activities = await Activity.find({ user: user._id }).lean();
+  const activityCounts = new Map<string, number>();
+  for (const activity of activities) {
+    activityCounts.set(activity.type, (activityCounts.get(activity.type) ?? 0) + 1);
+  }
+
+  const focusByActivity: Record<string, string> = {
+    run: 'endurance',
+    cycle: 'endurance',
+    strength: 'strength',
+    walk: 'mobility',
+    yoga: 'balance',
+  };
+  const dominantType = [...activityCounts.entries()].sort((left, right) => right[1] - left[1])[0]?.[0];
+  const focus = dominantType ? (focusByActivity[dominantType] ?? user.fitnessGoal) : user.fitnessGoal;
+  const workouts = await Workout.find({ focus }).lean();
+
+  return workouts.map((workout) => ({
+    ...workout,
+    reason: dominantType
+      ? `Matched to your ${dominantType} activity pattern and ${focus} focus`
+      : `Matched to your ${focus} fitness goal`,
   }));
 }
 
